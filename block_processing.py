@@ -1,13 +1,17 @@
+"""Task 4 / Person 1: shared recursive fetching coordinator for all objects.
+
+All graph mutations happen on one asyncio event loop, without an await in
+between. The validation adapter owns semantic checks and permanent storage.
+"""
 import asyncio
 import logging
+from collections import defaultdict, deque
 from dataclasses import dataclass, field
-from typing import Callable
 
-from block import BlockValidator
 from config import errorType
 from object_hash import calculate_objectid
 from protocol import ObjectValidationError, sendMessage
-from utxo import execute_block
+from validation_adapter import ValidationAdapter
 
 log = logging.getLogger('network')
 
@@ -26,13 +30,15 @@ class BlockProcessor:
     """Historical class name retained for compatibility; handles both types."""
 
     def __init__(self, object_store, broadcast, send_error, peer_writers,
-                 *, validation=None, timeout=5.0):
+                 *, validation=None, timeout=5.0, on_block_validated=None):
         self.store = object_store
         self.validation = validation or ValidationAdapter(object_store)
         self.broadcast = broadcast
         self.send_error = send_error
         self.peer_writers = peer_writers
         self.timeout = timeout
+        self.on_block_validated = on_block_validated
+        self.external_requests: dict[str, asyncio.TimerHandle] = {}
         self.pending: dict[str, PendingObject] = {}
         self.dependents: dict[str, set[str]] = defaultdict(set)
         self.requested_objects: set[str] = set()
@@ -51,6 +57,26 @@ class BlockProcessor:
     def is_pending_or_requested(self, oid):
         return oid in self.pending or oid in self.requested_objects
 
+    async def request_object(self, oid, writer=None):
+    
+        if self.store.has_object(oid) or self.is_pending_or_requested(oid):
+            return False
+        self.requested_objects.add(oid)
+        self.external_requests[oid] = asyncio.get_running_loop().call_later(
+            self.timeout, self._external_timeout, oid
+        )
+        writers = set(self.peer_writers())
+        if writer is not None:
+            writers.add(writer)
+        self._spawn(self._request({oid}, writers))
+        return True
+
+    def _external_timeout(self, oid):
+        self.external_requests.pop(oid, None)
+        # A pending object may have acquired its own, later receipt deadline.
+        if not self.dependents.get(oid):
+            self.requested_objects.discard(oid)
+
     async def receive_block(self, block, writer):
         return await self.receive_object(block, writer)
 
@@ -67,6 +93,9 @@ class BlockProcessor:
         return await self._advance(oid, entry)
 
     def _on_received(self, oid):
+        timer = self.external_requests.pop(oid, None)
+        if timer is not None:
+            timer.cancel()
         self.requested_objects.discard(oid)
         for dependent in tuple(self.dependents.get(oid, ())):
             entry = self.pending.get(dependent)
@@ -119,6 +148,12 @@ class BlockProcessor:
         self._remove(oid)
         try:
             if published:
+                if entry.obj.get('type') == 'block' and self.on_block_validated is not None:
+                    try:
+                        await self.on_block_validated(oid, entry.obj)
+                    except Exception:
+                        # A chain-manager failure is local, not a peer error.
+                        log.exception('Chain-tip callback failed for %s', oid)
                 await self.broadcast(oid)
         finally:
             self._on_validated(oid)
@@ -164,7 +199,8 @@ class BlockProcessor:
                 users.discard(oid)
                 if not users:
                     self.dependents.pop(dep, None)
-                    self.requested_objects.discard(dep)
+                    if dep not in self.external_requests:
+                        self.requested_objects.discard(dep)
         return entry
 
     def _abort(self, root, code, explanation):
@@ -207,6 +243,9 @@ class BlockProcessor:
         for oid in list(self.pending):
             self._remove(oid)
         self.dependents.clear()
+        for timer in self.external_requests.values():
+            timer.cancel()
+        self.external_requests.clear()
         self.requested_objects.clear()
         tasks = list(self.background_tasks)
         for task in tasks:
