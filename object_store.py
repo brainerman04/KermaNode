@@ -5,6 +5,7 @@ import os
 import tempfile
 from pathlib import Path
 from config import GEN_BLOCK_ID
+from genesis import GENESIS_BLOCK
 from copy import deepcopy
 
 class ObjectStore:
@@ -13,6 +14,40 @@ class ObjectStore:
         self.objects = {}
         self.lock = asyncio.Lock()
         self.utxo_sets = {GEN_BLOCK_ID: {}}
+        self.chain_tip: tuple[str, int] | None = None
+
+    def initialize_chain(self):
+        """Restore the highest connected, validated block before networking starts."""
+        if object_hash.calculate_objectid(GENESIS_BLOCK) != GEN_BLOCK_ID:
+            raise RuntimeError("Genesis hash does not match GEN_BLOCK_ID")
+        if not self.has_object(GEN_BLOCK_ID):
+            snapshot = {**self.objects, GEN_BLOCK_ID: GENESIS_BLOCK}
+            self.save(snapshot)
+            self.objects = snapshot
+        children = {}
+        for block_id in self.utxo_sets:
+            block = self.objects.get(block_id)
+            if block and block.get("type") == "block" and isinstance(block.get("previd"), str):
+                children.setdefault(block["previd"], []).append(block_id)
+
+        level = [GEN_BLOCK_ID]
+        height = 0
+        while True:
+            next_level = [child for parent in level for child in children.get(parent, ())]
+            if not next_level:
+                break
+            level = next_level
+            height += 1
+        self.chain_tip = (level[0], height)
+
+    def on_valid_block(self, block_id: str, height: int) -> None:
+        if self.chain_tip is None or height > self.chain_tip[1]:
+            self.chain_tip = (block_id, height)
+
+    def get_current_chain_tip(self) -> str:
+        if self.chain_tip is None:
+            raise RuntimeError("Chain must be initialized before serving peers")
+        return self.chain_tip[0]
 
     def has_object(self, objectid):
         return objectid in self.objects
