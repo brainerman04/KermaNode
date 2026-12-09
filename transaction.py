@@ -10,7 +10,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
 
 class TransactionValidator:
-    def validate(self, transaction, object_store):
+    def validate(self, transaction, object_store, *, allow_missing=False):
         if not isinstance(transaction, dict):
             raise ObjectValidationError(errorType.INV_FORM, "Transaction must be a dictionary")
 
@@ -74,6 +74,7 @@ class TransactionValidator:
         total_input_value = 0
         seen_outpoints = set()
         verification_inputs = []
+        missing = set()
 
         for tx_input in transaction["inputs"]:
             if not isinstance(tx_input, dict):
@@ -125,7 +126,10 @@ class TransactionValidator:
             referenced_transaction = object_store.get_object(txid)
 
             if referenced_transaction is None:
-                raise ObjectValidationError(errorType.UNKNOWN_OBJ, "Referenced transaction not found")
+                if not allow_missing:
+                    raise ObjectValidationError(errorType.UNKNOWN_OBJ, "Referenced transaction not found")
+                missing.add(txid)
+                continue
             
             if not isinstance(referenced_transaction, dict) or referenced_transaction.get("type") != "transaction":
                 raise ObjectValidationError(errorType.INV_FORM, "Referenced object is not a transaction")
@@ -155,7 +159,7 @@ class TransactionValidator:
 
             verification_inputs.append((pubkey_bytes, signature_bytes))
 
-        if total_output_value > total_input_value:
+        if not missing and total_output_value > total_input_value:
             raise ObjectValidationError(errorType.INV_TX_CON, "Outputs exceed inputs")
 
         transaction_copy = deepcopy(transaction)
@@ -174,4 +178,4 @@ class TransactionValidator:
                     errorType.INV_TX_SIG, "Invalid Ed25519 signature"
                 ) from exc
 
-        return None
+        return missing if allow_missing else None

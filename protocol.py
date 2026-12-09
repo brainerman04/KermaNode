@@ -206,7 +206,7 @@ class ObjectValidationError(Exception):
         self.explanation = explanation
 
 
-def validate_object(obj: dict, object_store) -> None:
+def validate_object(obj: dict, object_store, *, allow_missing=False):
     from transaction import TransactionValidator
-    TransactionValidator().validate(obj, object_store)
+    return TransactionValidator().validate(obj, object_store, allow_missing=allow_missing)
     

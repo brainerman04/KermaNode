@@ -9,6 +9,7 @@ from protocol import ObjectValidationError, error_msg, object_exchange_format_er
 from dataclasses import dataclass
 from peer_manager import PeerManager
 from block_processing import BlockProcessor
+from validation_adapter import ValidationAdapter
 
 log = logging.getLogger(__name__)
 
@@ -132,6 +133,7 @@ def get_block_processor(object_store: ObjectStore) -> BlockProcessor:
             broadcast_ihaveobject,
             safe_send_error,
             lambda: [peer.writer for peer in peers.values()],
+            validation=ValidationAdapter(object_store, validate_object),
         )
         object_store.block_processor = processor
     return processor
@@ -139,7 +141,8 @@ def get_block_processor(object_store: ObjectStore) -> BlockProcessor:
 
 async def handle_ihaveobject(msg, writer, object_store: ObjectStore) -> None:
     # Wenn das Objekt nicht bekannt ist, eine getobject-Nachricht an den Peer senden
-    if not object_store.has_object(msg["objectid"]):
+    if (not object_store.has_object(msg["objectid"])
+            and not get_block_processor(object_store).is_pending_or_requested(msg["objectid"])):
         await sendMessage(writer, {"type": "getobject", "objectid": msg["objectid"]})
 
 
@@ -154,34 +157,8 @@ async def handle_getobject(msg, writer, object_store: ObjectStore) -> None:
 
 
 async def handle_object(msg, writer, object_store: ObjectStore) -> bool:
-    """Task 2 transactions + Task 3 blocks, sharing one object database."""
-    obj = msg["object"]
-    objectid = calculate_objectid(obj)
-    if object_store.has_object(objectid):
-        return True
-
-    if obj["type"] == "block":
-        return await get_block_processor(object_store).receive_block(obj, writer)
-
-    # Transaction path from Task 2: validate before storing or gossiping.
-    try:
-        validate_object(obj, object_store)
-    except ObjectValidationError as exc:
-        processor = getattr(object_store, "block_processor", None)
-        if processor is not None:
-            await processor.transaction_rejected(objectid, exc.error_type)
-        await safe_send_error(writer, exc.error_type, exc.explanation)
-        return exc.error_type == errorType.UNKNOWN_OBJ
-    except NotImplementedError:
-        log.error("Transaction validator is not implemented for object %s",objectid)
-        return True
-
-    if await object_store.add_and_save_if_new(obj):
-        await broadcast_ihaveobject(objectid)
-        processor = getattr(object_store, "block_processor", None)
-        if processor is not None:
-            processor.transaction_received(objectid)
-    return True
+    """Both object types share a single recursive fetching coordinator."""
+    return await get_block_processor(object_store).receive_object(msg["object"], writer)
 
 async def handle_incoming(reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter,

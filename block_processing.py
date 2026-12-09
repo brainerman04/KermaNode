@@ -1,10 +1,3 @@
-"""Task 3: network-independent coordination of block validation and fetching.
-
-The network module supplies callbacks for sending errors, gossip, and accessing
-currently handshaken peers. No changes to the Task 2 public method signatures
-are required.
-"""
-
 import asyncio
 import logging
 from dataclasses import dataclass, field
@@ -16,196 +9,206 @@ from object_hash import calculate_objectid
 from protocol import ObjectValidationError, sendMessage
 from utxo import execute_block
 
-log = logging.getLogger(__name__)
+log = logging.getLogger('network')
 
 
 @dataclass
-class PendingBlock:
-    block: dict
-    sender: object
-    missing: set[str]
-    timer: asyncio.Task | None = field(default=None)
+class PendingObject:
+    obj: dict
+    sources: set = field(default_factory=set)
+    missing: set[str] = field(default_factory=set)  # not yet received
+    waiting: set[str] = field(default_factory=set)  # not yet validated
+    timer: asyncio.TimerHandle | None = None
+    processing: bool = False
 
 
 class BlockProcessor:
-    """Connects BlockValidator, UTXO execution, storage, and network messages."""
+    """Historical class name retained for compatibility; handles both types."""
 
-    def __init__(self, object_store, broadcast, send_error, peer_writers: Callable):
+    def __init__(self, object_store, broadcast, send_error, peer_writers,
+                 *, validation=None, timeout=5.0):
         self.store = object_store
-        self.validator = BlockValidator()
+        self.validation = validation or ValidationAdapter(object_store)
         self.broadcast = broadcast
         self.send_error = send_error
         self.peer_writers = peer_writers
-        self.pending: dict[str, PendingBlock] = {}
-        self.processing: set[str] = set()
+        self.timeout = timeout
+        self.pending: dict[str, PendingObject] = {}
+        self.dependents: dict[str, set[str]] = defaultdict(set)
+        self.requested_objects: set[str] = set()
         self.background_tasks: set[asyncio.Task] = set()
 
-    @staticmethod
-    def _keep_connection(error_type) -> bool:
-        return error_type in (errorType.UNKNOWN_OBJ, errorType.UNFINDABLE_OBJ)
+    def _spawn(self, coro):
+        task = asyncio.create_task(coro)
+        self.background_tasks.add(task)
+        def done(task):
+            self.background_tasks.discard(task)
+            if not task.cancelled() and task.exception() is not None:
+                log.error('Object processing task failed', exc_info=(type(task.exception()), task.exception(), task.exception().__traceback__))
+        task.add_done_callback(done)
+        return task
 
-    async def _report(self, writer, error_type, explanation: str) -> bool:
-        await self.send_error(writer, error_type, explanation)
-        return self._keep_connection(error_type)
+    def is_pending_or_requested(self, oid):
+        return oid in self.pending or oid in self.requested_objects
 
-    def _check_base(self, block: dict) -> None:
-        """Reject invalid blocks before requesting any transactions."""
-        self.validator.validate_block_format(block)
-        self.validator.validate_genesis(block)
-        self.validator.validate_proof_of_work(block)
-        parent = self.validator.resolve_parent(block, self.store)
-        self.validator.validate_timestamp(block, parent)
-        self.validator.calculate_block_height(block, self.store)
-        if parent is not None and self.store.get_utxo(block["previd"]) is None:
-            raise ObjectValidationError(errorType.INV_ANC,"Parent block has no validated UTXO state.",)
+    async def receive_block(self, block, writer):
+        return await self.receive_object(block, writer)
 
-    async def receive_block(self, block: dict, writer) -> bool:
-        """Accept or reject a block; pending blocks do NOT block the peer reader."""
-        blockid = calculate_objectid(block)
-        if (self.store.has_object(blockid) or blockid in self.pending or blockid in self.processing):
+    async def receive_object(self, obj, writer):
+        oid = calculate_objectid(obj)
+        if self.store.has_object(oid):
             return True
-        try:
-            self._check_base(block)
-        except ObjectValidationError as exc:
-            return await self._report(writer, exc.error_type, exc.explanation)
-
-        missing = {txid for txid in block["txids"]
-                   if not self.store.has_object(txid)}
-        if not missing:
-            return await self._finalize(block, writer)
-
-        pending = PendingBlock(block=block, sender=writer, missing=missing)
-        self.pending[blockid] = pending
-        pending.timer = asyncio.create_task(
-            self._expire_after_five_seconds(blockid),
-            name=f"block-timeout:{blockid[:12]}",
-        )
-        await self._request_transactions(missing, writer)
-        return True
-
-    async def _request_transactions(self, txids: set[str], sender) -> None:
-        """Ask the original sender and other handshaken peers for every missing tx."""
-        writers = [sender, *self.peer_writers()]
-        distinct_writers = list(dict.fromkeys(writers))
-        async def request_one(writer, txid):
-            try:
-                await sendMessage(writer, {"type": "getobject", "objectid": txid})
-            except (OSError, TimeoutError, RuntimeError):
-                log.warning("Could not request transaction %s from peer", txid)
-
-        await asyncio.gather(*(
-            request_one(writer, txid)
-            for txid in sorted(txids)
-            for writer in distinct_writers
-        ))
-
-    async def _expire_after_five_seconds(self, blockid: str) -> None:
-        try:
-            await asyncio.sleep(5)
-            pending = self.pending.pop(blockid, None)
-            if pending is not None:
-                await self.send_error(
-                    pending.sender,
-                    errorType.UNFINDABLE_OBJ,
-                    f"Transactions still missing for block {blockid}: "
-                    + ", ".join(sorted(pending.missing)),
-                )
-        except asyncio.CancelledError:
-            return
-
-    def transaction_received(self, txid: str) -> None:
-        """Resume each block whose last missing transaction has just arrived."""
-        for blockid, pending in list(self.pending.items()):
-            pending.missing.discard(txid)
-            if pending.missing:
-                continue
-            self.pending.pop(blockid, None)
-            if pending.timer is not None:
-                pending.timer.cancel()
-            task = asyncio.create_task(
-                self._finalize(pending.block, pending.sender),
-                name=f"finish-block:{blockid[:12]}",
-            )
-            self.background_tasks.add(task)
-            task.add_done_callback(self.background_tasks.discard)
-
-    async def transaction_rejected(self, txid: str, error_type) -> None:
-        """Invalidate pending blocks whose required transaction proved invalid."""
-        if error_type == errorType.UNKNOWN_OBJ:
-            return  # Unknown dependencies may still arrive; use the 5s timeout.
-        for blockid, pending in list(self.pending.items()):
-            if txid not in pending.missing:
-                continue
-            self.pending.pop(blockid, None)
-            if pending.timer is not None:
-                pending.timer.cancel()
-            await self.send_error(
-                pending.sender,
-                errorType.INV_ANC,
-                f"Block {blockid} depends on an invalid transaction {txid}.",
-            )
-
-    async def _finalize(self, block: dict, sender) -> bool:
-        """Execute transactions, validate fees, save atomically, then gossip."""
-        blockid = calculate_objectid(block)
-        if self.store.has_object(blockid) or blockid in self.processing:
+        if oid in self.pending:
+            self.pending[oid].sources.add(writer)
             return True
-        self.processing.add(blockid)
+        entry = PendingObject(obj, {writer})
+        self.pending[oid] = entry
+        self._on_received(oid)
+        return await self._advance(oid, entry)
+
+    def _on_received(self, oid):
+        self.requested_objects.discard(oid)
+        for dependent in tuple(self.dependents.get(oid, ())):
+            entry = self.pending.get(dependent)
+            if entry is not None:
+                entry.missing.discard(oid)
+                if not entry.missing and entry.timer is not None:
+                    entry.timer.cancel()
+                    entry.timer = None
+
+    async def _advance(self, oid, entry):
+        if self.pending.get(oid) is not entry or entry.processing:
+            return True
+        entry.processing = True
         try:
-            self._check_base(block)
-            transactions = []
-            for txid in block["txids"]:
-                tx = self.store.get_object(txid)
-                if tx is None:
-                    raise ObjectValidationError(
-                        errorType.UNFINDABLE_OBJ,
-                        f"Transaction {txid} is not available.",
-                    )
-                if not isinstance(tx, dict) or tx.get("type") != "transaction":
-                    raise ObjectValidationError(
-                        errorType.INV_ANC,
-                        f"Object {txid} is not a transaction.",
-                    )
-                transactions.append(tx)
-
-            height = self.validator.calculate_block_height(block, self.store)
-            coinbase = self.validator.validate_block_coinbase(
-                transactions, height, self.store,
-            )
-            coinbase_txid = block["txids"][0] if coinbase is not None else None
-
-            parent_utxo = (
-                {} if block["previd"] is None
-                else self.store.get_utxo(block["previd"])
-            )
-            if parent_utxo is None:
-                raise ObjectValidationError(
-                    errorType.INV_ANC, "Missing UTXO state of the parent block.",
-                )
-
-            updated_utxo, total_fees = execute_block(
-                parent_utxo, transactions, coinbase_txid, self.store,
-            )
-            self.validator.validate_coinbase_reward(coinbase, total_fees)
-            await self.store.add_validated_block(block, updated_utxo)
+            waiting = self.validation.check(entry.obj)
+            if waiting:
+                entry.waiting = set(waiting)
+                entry.missing = {dep for dep in waiting if dep not in self.pending}
+                for dep in waiting:
+                    self.dependents[dep].add(oid)
+                if entry.missing:
+                    # The deadline measures direct receipt, NOT recursive validity.
+                    loop = asyncio.get_running_loop()
+                    entry.timer = loop.call_later(self.timeout, self._timeout, oid, entry)
+                    new_requests = entry.missing - self.requested_objects
+                    self.requested_objects.update(new_requests)
+                    if new_requests:
+                        writers = set(self.peer_writers()) | entry.sources
+                        self._spawn(self._request(new_requests, writers))
+                entry.processing = False
+                return True
+            published = await self.validation.persist(entry.obj)
         except ObjectValidationError as exc:
-            return await self._report(sender, exc.error_type, exc.explanation)
-        except (OSError, ValueError, TypeError, KeyError) as exc:
-            log.exception("Could not finish block %s", blockid)
-            return await self._report(
-                sender, errorType.INV_FORM, f"Block processing failed: {exc}",
-            )
+            code = exc.error_type
+            # A legacy validator may return UNKNOWN_OBJECT without IDs; report it.
+            if code == errorType.UNKNOWN_OBJ:
+                notices = self._abort(oid, errorType.UNFINDABLE_OBJ, exc.explanation)
+                notices[0] = (entry, code, exc.explanation)
+                await self._notify(notices)
+                return True
+            await self._notify(self._abort(oid, code, exc.explanation))
+            return code == errorType.UNFINDABLE_OBJ
+        except (OSError, NotImplementedError):
+            log.exception('Could not validate/persist %s', oid)
+            # Local implementation/storage errors are not evidence of peer fault.
+            notices = self._abort(oid, errorType.UNFINDABLE_OBJ, f'Could not finish object {oid}.')
+            await self._notify(notices[1:])
+            return True
+        # Keep the entry until persistence completes, so duplicates cannot race.
+        self._remove(oid)
+        try:
+            if published:
+                await self.broadcast(oid)
         finally:
-            self.processing.discard(blockid)
-
-        await self.broadcast(blockid)
+            self._on_validated(oid)
         return True
 
-    async def close(self) -> None:
-        """Cancel timers and background validators during server shutdown."""
-        tasks = [p.timer for p in self.pending.values() if p.timer]
-        tasks += list(self.background_tasks)
-        self.pending.clear()
+    async def _request(self, ids, writers):
+        async def send(writer, dep):
+            if dep not in self.requested_objects:
+                return
+            try:
+                await sendMessage(writer, {'type': 'getobject', 'objectid': dep})
+            except (OSError, TimeoutError, RuntimeError):
+                log.warning('Could not request object %s from peer', dep)
+        await asyncio.gather(*(send(w, dep) for dep in sorted(ids) for w in writers))
+
+    def _on_validated(self, oid):
+        for dependent in tuple(self.dependents.pop(oid, ())):
+            entry = self.pending.get(dependent)
+            if entry is None:
+                continue
+            entry.waiting.discard(oid)
+            if not entry.waiting:
+                self._spawn(self._advance(dependent, entry))
+
+    def _timeout(self, oid, entry):
+        # Identity check prevents a stale timer affecting a later retry.
+        if self.pending.get(oid) is not entry or not entry.missing:
+            return
+        self._spawn(self._notify(self._abort(
+            oid, errorType.UNFINDABLE_OBJ,
+            f'Objects still missing for {oid}: {", ".join(sorted(entry.missing))}'
+        )))
+
+    def _remove(self, oid):
+        entry = self.pending.pop(oid, None)
+        if entry is None:
+            return None
+        if entry.timer is not None:
+            entry.timer.cancel()
+        for dep in entry.waiting:
+            users = self.dependents.get(dep)
+            if users is not None:
+                users.discard(oid)
+                if not users:
+                    self.dependents.pop(dep, None)
+                    self.requested_objects.discard(dep)
+        return entry
+
+    def _abort(self, root, code, explanation):
+        """Remove the complete reverse closure before any network I/O."""
+        notices = []
+        queue = deque([root])
+        seen = set()
+        inherited = errorType.UNFINDABLE_OBJ if code == errorType.UNFINDABLE_OBJ else errorType.INV_ANC
+        while queue:
+            oid = queue.popleft()
+            if oid in seen:
+                continue
+            seen.add(oid)
+            queue.extend(self.dependents.pop(oid, ()))
+            entry = self._remove(oid)
+            if entry is not None:
+                notices.append((entry, code if oid == root else inherited,
+                                explanation if oid == root else f'Object {oid} depends on failed object {root}.'))
+        return notices
+
+    async def _notify(self, notices):
+        by_writer = defaultdict(list)
+        for entry, code, msg in notices:
+            for writer in entry.sources:
+                by_writer[writer].append((code, msg))
+        async def notify_writer(writer, errors):
+            disconnect = False
+            try:
+                for code, msg in errors:
+                    disconnect |= code not in (errorType.UNFINDABLE_OBJ, errorType.UNKNOWN_OBJ)
+                    await self.send_error(writer, code, msg)
+            except (OSError, TimeoutError, RuntimeError):
+                log.warning('Could not deliver object error')
+            finally:
+                if disconnect:
+                    writer.close()
+        await asyncio.gather(*(notify_writer(w, errors) for w, errors in by_writer.items()))
+
+    async def close(self):
+        for oid in list(self.pending):
+            self._remove(oid)
+        self.dependents.clear()
+        self.requested_objects.clear()
+        tasks = list(self.background_tasks)
         for task in tasks:
             task.cancel()
         if tasks:
