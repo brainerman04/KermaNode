@@ -12,6 +12,10 @@ from transaction import TransactionValidator
 BLOCK_TARGET = "0000abc000000000000000000000000000000000000000000000000000000000"
 
 
+def meets_block_target(block_id: str) -> bool:
+    return int(block_id, 16) < int(BLOCK_TARGET, 16)
+
+
 def _is_hex32(value: object) -> bool:
     """Prüft Hexwerte mit 32 Bytes. Jedes Byte braucht zwei Hexzeichen."""
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
@@ -69,10 +73,7 @@ class BlockValidator:
     def validate_proof_of_work(self, block: dict) -> None:
         """Prüft, ob der Hash des vollständigen Blocks strikt unter dem Target liegt."""
         blockID = calculate_objectid(block)
-        # Block-ID und Target sind Hexzahlen. Basis 16 ergibt ihre numerischen Werte.
-        BLOCK_TARGET_INT = int(BLOCK_TARGET, 16)
-        blockID_INT = int(blockID, 16)
-        if blockID_INT >= BLOCK_TARGET_INT:
+        if not meets_block_target(blockID):
             raise ObjectValidationError(
                 errorType.INV_BLOCK_POW,
                 f"Block proof of work is invalid: {blockID} is not less than {BLOCK_TARGET}.",

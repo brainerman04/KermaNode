@@ -6,10 +6,11 @@ from config import HOST, PORT, MAX_LINE_BYTES, CONNECT_TIMEOUT, errorType, PUBLI
 from object_hash import calculate_objectid
 from object_store import ObjectStore
 from protocol import ObjectValidationError, error_msg, object_exchange_format_error, sendMessage, validate_hello, validate_message, validate_object
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from peer_manager import PeerManager
 from block_processing import BlockProcessor
 from validation_adapter import ValidationAdapter
+from block import meets_block_target
 
 log = logging.getLogger(__name__)
 
@@ -107,6 +108,15 @@ class Peer:
     host: str
     port: int
     writer: asyncio.StreamWriter
+    announced_tips: dict[str, asyncio.TimerHandle] = field(default_factory=dict)
+
+    def remember_tip(self, block_id: str) -> None:
+        old_timer = self.announced_tips.pop(block_id, None)
+        if old_timer is not None:
+            old_timer.cancel()
+        self.announced_tips[block_id] = asyncio.get_running_loop().call_later(
+            5, self.announced_tips.pop, block_id, None
+        )
 
 peers: dict[str, Peer] = {}   # "host:port" → Peer
 
@@ -128,12 +138,19 @@ def get_block_processor(object_store: ObjectStore) -> BlockProcessor:
     """One shared processor per node, for both inbound and outbound peers."""
     processor = getattr(object_store, "block_processor", None)
     if processor is None:
+        validation = ValidationAdapter(object_store, validate_object)
+
+        async def update_tip(block_id, block):
+            height = validation.block.calculate_block_height(block, object_store)
+            object_store.on_valid_block(block_id, height)
+
         processor = BlockProcessor(
             object_store,
             broadcast_ihaveobject,
             safe_send_error,
             lambda: [peer.writer for peer in peers.values()],
-            validation=ValidationAdapter(object_store, validate_object),
+            validation=validation,
+            on_block_validated=update_tip,
         )
         object_store.block_processor = processor
     return processor
@@ -157,8 +174,23 @@ async def handle_getobject(msg, writer, object_store: ObjectStore) -> None:
 
 
 async def handle_object(msg, writer, object_store: ObjectStore) -> bool:
-    """Both object types share a single recursive fetching coordinator."""
-    return await get_block_processor(object_store).receive_object(msg["object"], writer)
+    obj = msg["object"]
+    await resolve_tip_announcements(calculate_objectid(obj), obj["type"])
+    return await get_block_processor(object_store).receive_object(obj, writer)
+
+async def resolve_tip_announcements(object_id: str, object_type: str) -> None:
+    mistaken = []
+    for peer in peers.values():
+        timer = peer.announced_tips.pop(object_id, None)
+        if timer is not None:
+            timer.cancel()
+            if object_type != "block":
+                mistaken.append(peer.writer)
+    for writer in mistaken:
+        await safe_send_error(writer, errorType.INV_FORM,
+                              f"Announced chain tip {object_id} is a {object_type}.")
+        writer.close()
+
 
 async def handle_incoming(reader: asyncio.StreamReader,
                            writer: asyncio.StreamWriter,
@@ -177,6 +209,7 @@ async def handle_incoming(reader: asyncio.StreamReader,
     try:
         await sendMessage(writer, answer_hello)
         await sendMessage(writer, getpeers)
+        await sendMessage(writer, {"type": "getchaintip"})
         while True:
             if not hello_received:
                 remaining = max(0, deadline - time.monotonic())
@@ -248,6 +281,30 @@ async def handle_incoming(reader: asyncio.StreamReader,
                 await safe_send_error(writer, errorType.INV_FORM, explanation)
                 return
 
+            if msg["type"] == "getchaintip":
+                await sendMessage(writer, {
+                    "type": "chaintip",
+                    "blockid": object_store.get_current_chain_tip(),
+                })
+
+            if msg["type"] == "chaintip":
+                block_id = msg["blockid"]
+                obj = object_store.get_object(block_id)
+                processor = get_block_processor(object_store)
+                if obj is None and block_id in processor.pending:
+                    obj = processor.pending[block_id].obj
+                if obj is not None and obj.get("type") != "block":
+                    await safe_send_error(writer, errorType.INV_FORM,
+                                          f"Chain tip {block_id} refers to a non-block object.")
+                    return
+                if not meets_block_target(block_id):
+                    await safe_send_error(writer, errorType.INV_BLOCK_POW,
+                                          f"Chain tip {block_id} does not meet the block target.")
+                    return
+                if obj is None:
+                    peers[peer_id].remember_tip(block_id)
+                    await processor.request_object(block_id, writer)
+
             if msg["type"] == "getpeers":
                 if PUBLIC_HOST is not None:
                     my_address = f"{PUBLIC_HOST}:{PORT}"
@@ -292,7 +349,9 @@ async def handle_incoming(reader: asyncio.StreamReader,
         # Läuft auch bei return und Exceptions. pop(..., None) ist auch dann
         # sicher, wenn der Eintrag bereits entfernt wurde.
         if peer_id in peers and peers[peer_id].writer is writer:
-            peers.pop(peer_id, None)
+            peer = peers.pop(peer_id)
+            for timer in peer.announced_tips.values():
+                timer.cancel()
 
         writer.close()
         try:

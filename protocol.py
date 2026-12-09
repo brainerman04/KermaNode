@@ -59,12 +59,14 @@ async def error_msg(writer: asyncio.StreamWriter, err_type: errorType, explanati
 
 def object_exchange_format_error(msg: object) -> str | None:
     if not isinstance(msg, dict) or msg.get("type") not in (
-        "ihaveobject", "getobject", "object"
+        "ihaveobject", "getobject", "object", "chaintip"
     ):
         return None
 
     message_type = msg["type"]
     payload_key = "object" if message_type == "object" else "objectid"
+    if message_type == "chaintip":
+        payload_key = "blockid"
     required_keys = {"type", payload_key}
     if required_keys - set(msg):
         return f"{message_type} message is missing required field '{payload_key}'."
@@ -77,10 +79,10 @@ def object_exchange_format_error(msg: object) -> str | None:
     payload = msg[payload_key]
     if message_type != "object":
         if not isinstance(payload, str):
-            return f"{message_type} field 'objectid' must be a string."
+            return f"{message_type} field '{payload_key}' must be a string."
         if re.fullmatch(r"[0-9a-f]{64}", payload) is None:
             return (
-                f"{message_type} field 'objectid' must contain exactly 64 "
+                f"{message_type} field '{payload_key}' must contain exactly 64 "
                 "lowercase hexadecimal characters (0-9, a-f)."
             )
     else:
@@ -123,7 +125,7 @@ def validate_message(msg: object) -> bool:
     if msg["type"] not in allowed_types:
         return False
 
-    if msg["type"] == "getpeers":
+    if msg["type"] in ("getpeers", "getchaintip"):
         if set(msg.keys()) != {"type"}:
             return False
 
@@ -144,7 +146,7 @@ def validate_message(msg: object) -> bool:
             if not validate_peer_address(peer):
                 return False
 
-    if msg["type"] in ("ihaveobject", "getobject", "object"):
+    if msg["type"] in ("ihaveobject", "getobject", "object", "chaintip"):
         return object_exchange_format_error(msg) is None
 
     return True

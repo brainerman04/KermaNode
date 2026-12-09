@@ -6,6 +6,8 @@ from pathlib import Path
 from unittest.mock import patch, Mock
 
 import network
+from block import BLOCK_TARGET
+from config import GEN_BLOCK_ID
 from config import errorType
 from object_hash import calculate_objectid
 from object_store import ObjectStore
@@ -67,6 +69,7 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.clients.append(client)
         self.assertEqual((await self.receive(client))["type"], "hello")
         self.assertEqual((await self.receive(client))["type"], "getpeers")
+        self.assertEqual(await self.receive(client), {"type": "getchaintip"})
         if handshake:
             await self.send(client, {"type":"hello", "version":"0.10.0", "agent":"Test"})
             # A response acts as a barrier: the server processed the handshake.
@@ -77,6 +80,63 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
     async def barrier(self, client):
         await self.send(client, {"type":"getpeers"})
         self.assertEqual((await self.receive(client))["type"], "peers")
+
+    async def test_mempool_messages_are_ignored_after_handshake(self):
+        client = await self.connect()
+        await self.send(client, {"type": "getmempool"})
+        await self.send(client, {"type": "mempool", "txids": ["a" * 64]})
+        await self.barrier(client)
+
+    async def test_chaintip_type_and_pow(self):
+        self.store.initialize_chain()
+        self.store.add_object(self.obj)
+        observer = await self.connect()
+        await self.send(observer, {"type": "chaintip", "blockid": GEN_BLOCK_ID})
+        await self.barrier(observer)
+
+        for block_id, expected in ((self.oid, "INVALID_FORMAT"),
+                                   (BLOCK_TARGET, "INVALID_BLOCK_POW"),
+                                   ("f" * 64, "INVALID_BLOCK_POW")):
+            with self.subTest(block_id=block_id):
+                client = await self.connect()
+                await self.send(client, {"type": "chaintip", "blockid": block_id})
+                self.assertEqual((await self.receive(client))["name"], expected)
+                self.assertIsNone(await self.receive(client))
+                await self.barrier(observer)
+        self.assertEqual(self.store.chain_tip, (GEN_BLOCK_ID, 0))
+
+    async def test_transaction_response_blames_only_tip_announcers(self):
+        self.store.initialize_chain()
+        # This transaction's real hash passes the initial block target check.
+        tx = {"type": "transaction", "height": 92518, "outputs": []}
+        oid = calculate_objectid(tx)
+        first, second, supplier = await self.connect(), await self.connect(), await self.connect()
+        await self.send(first, {"type": "chaintip", "blockid": oid})
+        for peer in (first, second, supplier):
+            self.assertEqual(await self.receive(peer), {"type": "getobject", "objectid": oid})
+        await self.send(second, {"type": "chaintip", "blockid": oid})
+        await self.barrier(second)
+        await self.send(supplier, {"type": "object", "object": tx})
+        for announcer in (first, second):
+            self.assertEqual((await self.receive(announcer))["name"], "INVALID_FORMAT")
+            self.assertIsNone(await self.receive(announcer))
+        self.assertEqual(await self.receive(supplier), {"type": "ihaveobject", "objectid": oid})
+        await self.barrier(supplier)
+        self.assertEqual(self.store.get_object(oid), tx)
+        self.assertEqual(self.store.chain_tip, (GEN_BLOCK_ID, 0))
+
+    async def test_unknown_tip_requested_from_all_handshaken_peers(self):
+        self.store.initialize_chain()
+        sender, observer = await self.connect(), await self.connect()
+        waiting = await self.connect(handshake=False)
+        block_id = "000020cb0002575a71955763adf365c78182f0bb5bee767794ebc7346e0a2194"
+        await self.send(sender, {"type": "chaintip", "blockid": block_id})
+        for client in (sender, observer):
+            self.assertEqual(await self.receive(client), {"type": "getobject", "objectid": block_id})
+            await self.barrier(client)
+        await self.send(waiting, {"type": "hello", "version": "0.10.0", "agent": "Late"})
+        await self.barrier(waiting)
+        self.assertEqual(self.store.chain_tip, (GEN_BLOCK_ID, 0))
 
     async def test_two_peers_exchange_dedup_and_reload(self):
         a, b = await self.connect(), await self.connect()
@@ -130,7 +190,10 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
         cases = [({"type":"object"}, "missing"),
                  ({"type":"object", "object":None}, "JSON object"),
                  ({"type":"ihaveobject", "objectid":"abc"}, "64"),
-                 ({"type":"getobject", "objectid":"A"*64}, "lowercase")]
+                 ({"type":"getobject", "objectid":"A"*64}, "lowercase"),
+                 ({"type":"chaintip"}, "blockid"),
+                 ({"type":"chaintip", "blockid":"0"*64, "height":1}, "additional"),
+                 ({"type":"chaintip", "blockid":"A"*64}, "lowercase")]
         for msg, reason in cases:
             a = await self.connect()
             await self.send(a, msg)
@@ -176,8 +239,9 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
         self.store.add_object(self.obj)
         async def remote(reader, writer):
             try:
-                await asyncio.wait_for(reader.readline(), 2)
-                await asyncio.wait_for(reader.readline(), 2)
+                for expected in ("hello", "getpeers", "getchaintip"):
+                    message = json.loads(await asyncio.wait_for(reader.readline(), 2))
+                    self.assertEqual(message["type"], expected)
                 writer.write((json.dumps({"type":"hello","version":"0.10.0","agent":"Remote"})+"\n"+
                               json.dumps({"type":"getobject","objectid":self.oid})+"\n").encode())
                 await writer.drain()
@@ -223,10 +287,10 @@ class ExchangeTests(unittest.IsolatedAsyncioTestCase):
 
 class EnvelopeTests(unittest.TestCase):
     def test_ids_and_object_envelopes(self):
-        for kind in ("ihaveobject", "getobject"):
-            self.assertTrue(validate_message({"type":kind,"objectid":"a"*64}))
+        for kind, field in (("ihaveobject", "objectid"), ("getobject", "objectid"), ("chaintip", "blockid")):
+            self.assertTrue(validate_message({"type":kind, field:"a"*64}))
             for value in ("", "a"*63, "a"*65, "A"*64, "g"*64, None, 1, [], {}):
-                msg = {"type":kind, "objectid":value}
+                msg = {"type":kind, field:value}
                 self.assertFalse(validate_message(msg))
                 self.assertIsNotNone(object_exchange_format_error(msg))
         self.assertTrue(validate_message({"type":"object", "object":{"type":"transaction"}}))

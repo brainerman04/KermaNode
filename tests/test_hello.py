@@ -150,7 +150,7 @@ class HelloTests(unittest.IsolatedAsyncioTestCase):
         await network.handle_incoming(reader, writer, PeerManager(), ObjectStore())
         self.assertEqual(reader.read_count, 1)
         messages = writer.messages()
-        self.assertEqual([message["type"] for message in messages], ["hello", "getpeers", "error"])
+        self.assertEqual([message["type"] for message in messages], ["hello", "getpeers", "getchaintip", "error"])
         self.assertEqual(messages[-1]["name"], "INVALID_FORMAT")
         self.assertTrue(writer.closed)
         self.assertEqual(network.peers, {})
@@ -158,12 +158,23 @@ class HelloTests(unittest.IsolatedAsyncioTestCase):
     async def test_success_keeps_reading_until_peer_disconnects(self):
         writer = FakeWriter()
         reader = FakeReader([hello(), {"type": "getchaintip"}], writer)
-        await network.handle_incoming(reader, writer, PeerManager(), ObjectStore())
+        store = ObjectStore()
+        tip = "000020cb0002575a71955763adf365c78182f0bb5bee767794ebc7346e0a2194"
+        store.on_valid_block(tip, 1)
+        await network.handle_incoming(reader, writer, PeerManager(), store)
         self.assertEqual(reader.read_count, 3)
         self.assertFalse(any(reader.closed_while_reading))
-        self.assertEqual([message["type"] for message in writer.messages()], ["hello", "getpeers"])
+        self.assertEqual(writer.messages()[-1], {"type": "chaintip", "blockid": tip})
         self.assertTrue(writer.closed)
         self.assertEqual(network.peers, {})
+
+    async def test_getchaintip_with_extra_field_closes_connection(self):
+        writer = FakeWriter()
+        reader = FakeReader([hello(), {"type": "getchaintip", "height": 1}], writer)
+        await network.handle_incoming(reader, writer, PeerManager(), ObjectStore())
+        self.assertEqual(writer.messages()[-1]["name"], "INVALID_FORMAT")
+        self.assertEqual(reader.read_count, 2)
+        self.assertTrue(writer.closed)
 
     async def test_message_before_hello_is_handshake_error(self):
         writer = FakeWriter()

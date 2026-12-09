@@ -38,11 +38,11 @@ COINBASE_ID = BLOCK["txids"][0]
 BLOCK_ID = "000020cb0002575a71955763adf365c78182f0bb5bee767794ebc7346e0a2194"
 
 
-class Task3IntegrationTests(unittest.IsolatedAsyncioTestCase):
+class NodeTCPTestCase(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.store = ObjectStore(Path(self.tmp.name) / "objects.json")
-        self.store.add_object(GENESIS_BLOCK)
+        self.store.initialize_chain()
         self.manager = PeerManager(Path(self.tmp.name) / "peers.json")
         self.clients = []
         self.tasks = set()
@@ -93,6 +93,7 @@ class Task3IntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.clients.append(client)
         self.assertEqual((await self._receive(client))["type"], "hello")
         self.assertEqual((await self._receive(client))["type"], "getpeers")
+        self.assertEqual(await self._receive(client), {"type": "getchaintip"})
         await self._send(client, {"type": "hello", "version": "0.10.0", "agent": "E2E"})
         await self._send(client, {"type": "getpeers"})
         self.assertEqual((await self._receive(client))["type"], "peers")
@@ -117,6 +118,7 @@ class Task3IntegrationTests(unittest.IsolatedAsyncioTestCase):
                 continue
             return msg
 
+class Task3IntegrationTests(NodeTCPTestCase):
     async def test_01_valid_coinbase_and_block_gossip_and_utxo(self):
         a, b = await self._connect(), await self._connect()
         await self._send(a, {"type": "object", "object": COINBASE})
